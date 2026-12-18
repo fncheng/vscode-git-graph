@@ -6,7 +6,7 @@ import * as vscode from 'vscode';
 import { AskpassEnvironment, AskpassManager } from './askpass/askpassManager';
 import { getConfig } from './config';
 import { Logger } from './logger';
-import { ActionedUser, CommitOrdering, DateType, DeepWriteable, ErrorInfo, ErrorInfoExtensionPrefix, GitCommit, GitCommitDetails, GitCommitStash, GitConfigLocation, GitFileChange, GitFileStatus, GitPushBranchMode, GitRepoConfig, GitRepoConfigBranches, GitResetMode, GitSignature, GitSignatureStatus, GitStash, GitTagDetails, MergeActionOn, RebaseActionOn, RebaseTodoEntry, RebaseTodoItem, SquashMessageFormat, TagType, Writeable } from './types';
+import { ActionedUser, BranchRef, CommitOrdering, DateType, DeepWriteable, ErrorInfo, ErrorInfoExtensionPrefix, GitCommit, GitCommitDetails, GitCommitStash, GitConfigLocation, GitFileChange, GitFileStatus, GitPushBranchMode, GitRepoConfig, GitRepoConfigBranches, GitResetMode, GitSignature, GitSignatureStatus, GitStash, GitTagDetails, MergeActionOn, RebaseActionOn, RebaseTodoEntry, RebaseTodoItem, SquashMessageFormat, TagType, Writeable } from './types';
 import { GitExecutable, GitVersionRequirement, UNABLE_TO_FIND_GIT_MSG, UNCOMMITTED, abbrevCommit, constructIncompatibleGitVersionMessage, doesVersionMeetRequirement, getPathFromStr, getPathFromUri, openGitTerminal, pathWithTrailingSlash, realpath, resolveSpawnOutput, showErrorMessage } from './utils';
 import { Disposable } from './utils/disposable';
 import { Event } from './utils/event';
@@ -41,6 +41,8 @@ export class DataSource extends Disposable {
 	private readonly logger: Logger;
 	private readonly askpassEnv: AskpassEnvironment;
 	private gitExecutable!: GitExecutable | null;
+	// Share only concurrent reference reads; completed snapshots never survive a refresh.
+	private readonly branchReferenceReads = new Map<string, Promise<BranchReference[]>>();
 	private gitExecutableSupportsGpgInfo!: boolean;
 	private gitFormatCommitDetails!: string;
 	private gitFormatLog!: string;
@@ -134,14 +136,14 @@ export class DataSource extends Disposable {
 	 * @param hideRemotes An array of hidden remotes.
 	 * @returns The repositories information.
 	 */
-	public getRepoInfo(repo: string, showRemoteBranches: boolean, showStashes: boolean, hideRemotes: ReadonlyArray<string>): Promise<GitRepoInfo> {
+	public getRepoInfo(repo: string, showRemoteBranches: boolean, showStashes: boolean, hideRemotes: ReadonlyArray<string>, excludeMode: boolean = false): Promise<GitRepoInfo> {
 		return Promise.all([
-			this.getBranches(repo, showRemoteBranches, hideRemotes),
+			excludeMode ? this.getBranchInfoForExclusion(repo, showRemoteBranches, hideRemotes) : this.getBranches(repo, showRemoteBranches, hideRemotes),
 			this.getRemotes(repo),
 			showStashes ? this.getStashes(repo) : Promise.resolve([])
 		]).then((results) => {
 			/* eslint no-console: "error" */
-			return { branches: results[0].branches, head: results[0].head, remotes: results[1], stashes: results[2], error: null };
+			return { ...results[0], remotes: results[1], stashes: results[2] };
 		}).catch((errorMessage) => {
 			return { branches: [], head: null, remotes: [], stashes: [], error: errorMessage };
 		});
@@ -161,9 +163,23 @@ export class DataSource extends Disposable {
 	 * @param stashes An array of all stashes in the repository.
 	 * @returns The commits in the repository.
 	 */
-	public getCommits(repo: string, branches: ReadonlyArray<string> | null, authors: ReadonlyArray<string> | null, maxCommits: number, showTags: boolean, showRemoteBranches: boolean, includeCommitsMentionedByReflogs: boolean, onlyFollowFirstParent: boolean, commitOrdering: CommitOrdering, remotes: ReadonlyArray<string>, hideRemotes: ReadonlyArray<string>, stashes: ReadonlyArray<GitStash>, simplifyByDecoration: boolean, pathFilter: string | null): Promise<GitCommitData> {
-		const config = getConfig();
+	public async getCommits(repo: string, branches: ReadonlyArray<string> | null, authors: ReadonlyArray<string> | null, maxCommits: number, showTags: boolean, showRemoteBranches: boolean, includeCommitsMentionedByReflogs: boolean, onlyFollowFirstParent: boolean, commitOrdering: CommitOrdering, remotes: ReadonlyArray<string>, hideRemotes: ReadonlyArray<string>, stashes: ReadonlyArray<GitStash>, simplifyByDecoration: boolean, pathFilter: string | null, excludedBranchRefs?: ReadonlyArray<string>, refSnapshot?: ReadonlyArray<BranchReference>): Promise<GitCommitData> {
+		// Read fresh references once for both topology and path classification queries.
+		let selection: ExcludedCommitSelection | null = null;
+		try {
+			if (excludedBranchRefs && excludedBranchRefs.length > 0) {
+				selection = await this.getExcludedCommitSelection(repo, excludedBranchRefs, showRemoteBranches, hideRemotes, refSnapshot);
+			}
+		} catch (errorMessage) {
+			return { commits: [], head: null, tags: [], moreCommitsAvailable: false, error: typeof errorMessage === 'string' ? errorMessage : String(errorMessage), pathFilterActive: false };
+		}
 		const pathFilterActive = pathFilter !== null && pathFilter !== '';
+		if (selection !== null && selection.hashes.length === 0) {
+			return { commits: [], head: null, tags: selection.refs.tags.map(tag => tag.name), moreCommitsAvailable: false, error: null, pathFilterActive: pathFilterActive };
+		}
+		const revisionInput = selection === null ? undefined : selection.hashes.join('\n') + '\n';
+		if (selection !== null) branches = [];
+		const config = getConfig();
 		const showTagsConfig = showTags && config.showCommitsOnlyReferencedByTags;
 
 		// Build commits query first (spawn #1) to maintain mock-compatible spawn order
@@ -173,8 +189,8 @@ export class DataSource extends Disposable {
 			// Spawn matching hashes (classification) and simplified topology in parallel.
 			// getLog uses --full-history --simplify-merges when pathFilter is set,
 			// so git handles topology filtering and parent rewriting natively.
-			const matchHashesPromise = this.getMatchingHashes(repo, branches, authors, maxCommits + 1, showTagsConfig, showRemoteBranches, includeCommitsMentionedByReflogs, onlyFollowFirstParent, commitOrdering, remotes, hideRemotes, stashes, simplifyByDecoration, pathFilter!);
-			const logPromise = this.getLog(repo, branches, authors, maxCommits + 1, showTagsConfig, showRemoteBranches, includeCommitsMentionedByReflogs, onlyFollowFirstParent, commitOrdering, remotes, hideRemotes, stashes, simplifyByDecoration, pathFilter!);
+			const matchHashesPromise = this.getMatchingHashes(repo, branches, authors, maxCommits + 1, showTagsConfig, showRemoteBranches, includeCommitsMentionedByReflogs, onlyFollowFirstParent, commitOrdering, remotes, hideRemotes, stashes, simplifyByDecoration, pathFilter!, revisionInput);
+			const logPromise = this.getLog(repo, branches, authors, maxCommits + 1, showTagsConfig, showRemoteBranches, includeCommitsMentionedByReflogs, onlyFollowFirstParent, commitOrdering, remotes, hideRemotes, stashes, simplifyByDecoration, pathFilter!, revisionInput);
 			commitsPromise = Promise.all([matchHashesPromise, logPromise]).then(([{ hashes }, logCommits]) => {
 				const moreAvailable = logCommits.length === maxCommits + 1;
 				if (moreAvailable) logCommits.pop();
@@ -188,14 +204,14 @@ export class DataSource extends Disposable {
 				};
 			});
 		} else {
-			commitsPromise = this.getLog(repo, branches, authors, maxCommits + 1, showTagsConfig, showRemoteBranches, includeCommitsMentionedByReflogs, onlyFollowFirstParent, commitOrdering, remotes, hideRemotes, stashes, simplifyByDecoration, null).then((commits) => ({
+			commitsPromise = this.getLog(repo, branches, authors, maxCommits + 1, showTagsConfig, showRemoteBranches, includeCommitsMentionedByReflogs, onlyFollowFirstParent, commitOrdering, remotes, hideRemotes, stashes, simplifyByDecoration, null, revisionInput).then((commits) => ({
 				commits: commits,
 				moreCommitsAvailable: commits.length === maxCommits + 1
 			}));
 		}
 
 		// Refs query (spawn #2) after commits to preserve spawn order
-		const refsPromise = this.getRefs(repo, showRemoteBranches, config.showRemoteHeads, hideRemotes).then((refData: GitRefData) => refData, (errorMessage: string) => errorMessage);
+		const refsPromise = (selection === null ? this.getRefs(repo, showRemoteBranches, config.showRemoteHeads, hideRemotes) : Promise.resolve(selection.refs)).then((refData: GitRefData) => refData, (errorMessage: string) => errorMessage);
 
 		return Promise.all([commitsPromise, refsPromise]).then(async (results) => {
 			let { commits, moreCommitsAvailable } = results[0];
@@ -1722,7 +1738,7 @@ export class DataSource extends Disposable {
 	 * @param hideRemotes An array of hidden remotes.
 	 * @returns The branch data.
 	 */
-	private getBranches(repo: string, showRemoteBranches: boolean, hideRemotes: ReadonlyArray<string>) {
+	private getBranches(repo: string, showRemoteBranches: boolean, hideRemotes: ReadonlyArray<string>): Promise<GitBranchData> {
 		let args = ['branch'];
 		if (showRemoteBranches) args.push('-a');
 		args.push('--no-color');
@@ -1748,6 +1764,82 @@ export class DataSource extends Disposable {
 			}
 			return branchData;
 		});
+	}
+
+	/** Read references once per concurrent request group, including symbolic targets and annotated tags. */
+	private getBranchReferences(repo: string): Promise<BranchReference[]> {
+		const existing = this.branchReferenceReads.get(repo);
+		if (existing) return existing;
+		const pending = this.spawnGit(['for-each-ref', '--format=%(refname)%00%(objectname)%00%(symref)%00%(HEAD)%00%(*objectname)', 'refs/heads/', 'refs/remotes/', 'refs/tags/'], repo, stdout => stdout.split(EOL_REGEX).filter(line => line !== '').map(line => {
+			const [ref, hash, target, head, peeledHash] = line.split('\0');
+			return { ref, hash, target, current: head === '*', peeledHash };
+		}));
+		this.branchReferenceReads.set(repo, pending);
+		const clear = () => this.branchReferenceReads.delete(repo);
+		pending.then(clear, clear);
+		return pending;
+	}
+
+	/** Preserve branch selection names while returning all real references for exclusion cleanup. */
+	private async getBranchInfoForExclusion(repo: string, showRemoteBranches: boolean, hideRemotes: ReadonlyArray<string>): Promise<GitBranchData> {
+		const references = await this.getBranchReferences(repo);
+		const showRemoteHeads = getConfig().showRemoteHeads;
+		const branchRefs: BranchRef[] = [], branches: string[] = [];
+		let head: string | null = null;
+		for (const item of references) {
+			if (item.ref.startsWith('refs/tags/')) continue;
+			const local = item.ref.startsWith('refs/heads/');
+			const visible = this.isBranchReferenceVisible(item.ref, showRemoteBranches, hideRemotes);
+			if (!item.target) branchRefs.push({ ref: item.ref, visible });
+			if (!visible || (!local && item.target && !showRemoteHeads && item.ref.endsWith('/HEAD'))) continue;
+			const name = local ? item.ref.substring(11) : item.ref.substring(5);
+			if (item.current) {
+				head = name;
+				branches.unshift(name);
+			} else {
+				branches.push(name);
+			}
+		}
+		return { branches, head, branchRefs, refSnapshot: references, error: null };
+	}
+
+	private isBranchReferenceVisible(ref: string, showRemoteBranches: boolean, hideRemotes: ReadonlyArray<string>): boolean {
+		return ref.startsWith('refs/heads/') || (showRemoteBranches && ref.startsWith('refs/remotes/') && !hideRemotes.some(remote => ref.startsWith('refs/remotes/' + remote + '/')));
+	}
+
+	/** Select remaining branch tips, never subtracting shared ancestors or adding implicit HEAD. */
+	private async getExcludedCommitSelection(repo: string, excludedRefs: ReadonlyArray<string>, showRemoteBranches: boolean, hideRemotes: ReadonlyArray<string>, refSnapshot?: ReadonlyArray<BranchReference>): Promise<ExcludedCommitSelection | null> {
+		const references = refSnapshot || await this.getBranchReferences(repo);
+		const excluded = new Set(excludedRefs);
+		const allowed = new Set<string>(), hashes = new Set<string>();
+		const refs: GitRefData = { head: null, heads: [], tags: [], remotes: [] };
+		let hasExclusions = false;
+		for (const item of references) {
+			if (item.target || !this.isBranchReferenceVisible(item.ref, showRemoteBranches, hideRemotes)) continue;
+			if (excluded.has(item.ref)) {
+				hasExclusions = true;
+				continue;
+			}
+			allowed.add(item.ref);
+			hashes.add(item.hash);
+			// A hidden HEAD must not bring back working changes or be reinserted by path filtering.
+			if (item.current) refs.head = item.hash;
+		}
+		if (!hasExclusions) return null;
+
+		// Resolve aliases after collecting all targets, regardless of reference order.
+		const showRemoteHeads = getConfig().showRemoteHeads;
+		for (const item of references) {
+			if (item.ref.startsWith('refs/tags/')) {
+				refs.tags.push({ name: item.ref.substring(10), hash: item.peeledHash || item.hash, annotated: item.peeledHash !== '' });
+			} else if (item.ref.startsWith('refs/heads/') && allowed.has(item.ref)) {
+				refs.heads.push({ name: item.ref.substring(11), hash: item.hash });
+			} else if (item.ref.startsWith('refs/remotes/') && allowed.has(item.target || item.ref)) {
+				if (item.target && (!this.isBranchReferenceVisible(item.ref, showRemoteBranches, hideRemotes) || (!showRemoteHeads && item.ref.endsWith('/HEAD')))) continue;
+				refs.remotes.push({ name: item.ref.substring(13), hash: item.hash });
+			}
+		}
+		return { hashes: Array.from(hashes), refs };
 	}
 
 	/**
@@ -1934,7 +2026,7 @@ export class DataSource extends Disposable {
 		return args;
 	}
 
-	private getLog(repo: string, branches: ReadonlyArray<string> | null, authors: ReadonlyArray<string> | null, num: number, includeTags: boolean, includeRemotes: boolean, includeCommitsMentionedByReflogs: boolean, onlyFollowFirstParent: boolean, order: CommitOrdering, remotes: ReadonlyArray<string>, hideRemotes: ReadonlyArray<string>, stashes: ReadonlyArray<GitStash>, simplifyByDecoration: boolean, pathFilter: string | null, sinceDate?: number, beforeDate?: number, startCommit?: string) {
+	private getLog(repo: string, branches: ReadonlyArray<string> | null, authors: ReadonlyArray<string> | null, num: number, includeTags: boolean, includeRemotes: boolean, includeCommitsMentionedByReflogs: boolean, onlyFollowFirstParent: boolean, order: CommitOrdering, remotes: ReadonlyArray<string>, hideRemotes: ReadonlyArray<string>, stashes: ReadonlyArray<GitStash>, simplifyByDecoration: boolean, pathFilter: string | null, revisionInput?: string, sinceDate?: number, beforeDate?: number, startCommit?: string) {
 		const args = ['-c', 'log.showSignature=false', 'log', '--max-count=' + num, '--format=' + this.gitFormatLog, '--' + order + '-order'];
 		if (sinceDate !== undefined) {
 			args.push('--after=' + sinceDate);
@@ -1947,6 +2039,7 @@ export class DataSource extends Disposable {
 		} else {
 			args.push(...this.buildLogBranchArgs(branches, authors, includeTags, includeRemotes, includeCommitsMentionedByReflogs, onlyFollowFirstParent, remotes, hideRemotes, stashes, simplifyByDecoration));
 		}
+		if (revisionInput !== undefined) args.push('--stdin');
 		if (pathFilter !== null && pathFilter !== '') {
 			args.push('--full-history', '--simplify-merges', '--');
 			args.push(...this.parsePathFilter(pathFilter));
@@ -1963,16 +2056,17 @@ export class DataSource extends Disposable {
 				commits.push({ hash: line[0], parents: line[1] !== '' ? line[1].split(' ') : [], author: line[2], email: line[3], date: parseInt(line[4]), message: line[5] });
 			}
 			return commits;
-		});
+		}, revisionInput);
 	}
 
 	/**
 	 * Get matching commit hashes for a path filter.
 	 * @returns Ordered matches (date DESC) and a Set for quick lookup.
 	 */
-	private getMatchingHashes(repo: string, branches: ReadonlyArray<string> | null, authors: ReadonlyArray<string> | null, num: number, includeTags: boolean, includeRemotes: boolean, includeCommitsMentionedByReflogs: boolean, onlyFollowFirstParent: boolean, order: CommitOrdering, remotes: ReadonlyArray<string>, hideRemotes: ReadonlyArray<string>, stashes: ReadonlyArray<GitStash>, simplifyByDecoration: boolean, pathFilter: string): Promise<{ matches: { hash: string, date: number }[], hashes: Set<string> }> {
+	private getMatchingHashes(repo: string, branches: ReadonlyArray<string> | null, authors: ReadonlyArray<string> | null, num: number, includeTags: boolean, includeRemotes: boolean, includeCommitsMentionedByReflogs: boolean, onlyFollowFirstParent: boolean, order: CommitOrdering, remotes: ReadonlyArray<string>, hideRemotes: ReadonlyArray<string>, stashes: ReadonlyArray<GitStash>, simplifyByDecoration: boolean, pathFilter: string, revisionInput?: string): Promise<{ matches: { hash: string, date: number }[], hashes: Set<string> }> {
 		const args = ['-c', 'log.showSignature=false', 'log', '--max-count=' + num, '--format=%H%x00%ct', '--' + order + '-order'];
 		args.push(...this.buildLogBranchArgs(branches, authors, includeTags, includeRemotes, includeCommitsMentionedByReflogs, onlyFollowFirstParent, remotes, hideRemotes, stashes, simplifyByDecoration));
+		if (revisionInput !== undefined) args.push('--stdin');
 		args.push('--');
 		args.push(...this.parsePathFilter(pathFilter));
 
@@ -1987,7 +2081,7 @@ export class DataSource extends Disposable {
 				hashes.add(parts[0]);
 			}
 			return { matches, hashes };
-		});
+		}, revisionInput);
 	}
 
 	/**
@@ -2310,8 +2404,8 @@ export class DataSource extends Disposable {
 	 * @param repo The repository to run the command in.
 	 * @param resolveValue A callback invoked to resolve the data from `stdout`.
 	 */
-	private spawnGit<T>(args: string[], repo: string, resolveValue: { (stdout: string): T }) {
-		return this._spawnGit(args, repo, (stdout) => resolveValue(stdout.toString()));
+	private spawnGit<T>(args: string[], repo: string, resolveValue: { (stdout: string): T }, input?: string) {
+		return this._spawnGit(args, repo, (stdout) => resolveValue(stdout.toString()), false, input);
 	}
 
 	/**
@@ -2321,16 +2415,17 @@ export class DataSource extends Disposable {
 	 * @param resolveValue A callback invoked to resolve the data from `stdout` and `stderr`.
 	 * @param ignoreExitCode Ignore the exit code returned by Git (default: `FALSE`).
 	 */
-	private _spawnGit<T>(args: string[], repo: string, resolveValue: { (stdout: Buffer, stderr: string): T }, ignoreExitCode: boolean = false) {
+	private _spawnGit<T>(args: string[], repo: string, resolveValue: { (stdout: Buffer, stderr: string): T }, ignoreExitCode: boolean = false, input?: string) {
 		return new Promise<T>((resolve, reject) => {
 			if (this.gitExecutable === null) {
 				return reject(UNABLE_TO_FIND_GIT_MSG);
 			}
 
-			resolveSpawnOutput(cp.spawn(this.gitExecutable.path, args, {
+			const child = cp.spawn(this.gitExecutable.path, args, {
 				cwd: repo,
 				env: Object.assign({}, process.env, this.askpassEnv)
-			})).then((values) => {
+			});
+			resolveSpawnOutput(child).then((values) => {
 				const status = values[0], stdout = values[1], stderr = values[2];
 				if (status.code === 0 || ignoreExitCode) {
 					resolve(resolveValue(stdout, stderr));
@@ -2339,6 +2434,10 @@ export class DataSource extends Disposable {
 				}
 			});
 
+			if (input !== undefined && child.stdin !== null) {
+				child.stdin.on('error', (error: Error) => reject(error.message));
+				child.stdin.end(input);
+			}
 			this.logger.logCmd('git', args);
 		});
 	}
@@ -2455,6 +2554,8 @@ interface DiffNumStatRecord {
 }
 
 interface GitBranchData {
+	readonly branchRefs?: ReadonlyArray<BranchRef>;
+	readonly refSnapshot?: ReadonlyArray<BranchReference>;
 	branches: string[];
 	head: string | null;
 	error: ErrorInfo;
@@ -2529,4 +2630,18 @@ interface GitTagDetailsData {
 interface GpgStatusCodeParsingDetails {
 	readonly status: GitSignatureStatus,
 	readonly uid: boolean
+}
+
+/** Full references keep symbolic aliases separate from independently selectable branches. */
+export interface BranchReference {
+	readonly ref: string;
+	readonly hash: string;
+	readonly target: string;
+	readonly current: boolean;
+	readonly peeledHash: string;
+}
+
+interface ExcludedCommitSelection {
+	readonly hashes: string[];
+	readonly refs: GitRefData;
 }

@@ -14,6 +14,8 @@ class Dropdown {
 	private readonly changeCallback: (values: string[]) => void;
 	private readonly filterSubmitCallback: ((value: string) => void) | null;
 
+	// In exclusion mode "Show All" means that no individual option is checked.
+	private explicitSelection = false;
 	private options: ReadonlyArray<DropdownOption> = [];
 	private optionsSelected: boolean[] = [];
 	private lastSelected: number = 0; // Only used when multipleAllowed === false
@@ -109,13 +111,15 @@ class Dropdown {
 	 * @param options An array of the options to display in the dropdown.
 	 * @param optionsSelected An array of the selected options in the dropdown.
 	 */
-	public setOptions(options: ReadonlyArray<DropdownOption>, optionsSelected: string[] | null) {
+	public setOptions(options: ReadonlyArray<DropdownOption>, optionsSelected: string[] | null, explicitSelection = false) {
+		this.explicitSelection = explicitSelection;
 		this.options = options;
 		this.optionsSelected = [];
 		let selectedOption = -1, isSelected;
 		if (optionsSelected) {
+			const selectedValues = new Set(optionsSelected);
 			for (let i = 0; i < options.length; i++) {
-				isSelected = optionsSelected.includes(options[i].value);
+				isSelected = selectedValues.has(options[i].value);
 				this.optionsSelected[i] = isSelected;
 				if (isSelected) {
 					selectedOption = i;
@@ -139,7 +143,7 @@ class Dropdown {
 	 */
 	public isSelected(value: string) {
 		if (this.options.length > 0) {
-			if (this.multipleAllowed && this.optionsSelected[0]) {
+			if (!this.explicitSelection && this.multipleAllowed && this.optionsSelected[0]) {
 				// Multiple options can be selected, and "Show All" is selected.
 				return true;
 			}
@@ -166,8 +170,8 @@ class Dropdown {
 	 */
 	public selectOption(value: string, event: MouseEvent | undefined) {
 		const optionIndex = this.options.findIndex((option) => value === option.value);
-		if (optionIndex < 0 && (this.optionsSelected[0] || this.optionsSelected[optionIndex])) return;
-		if (this.multipleAllowed && !this.optionsSelected[0] && (!this.selectMultipleWithCtrl || (event && (event.ctrlKey || event.metaKey)))) {
+		if (optionIndex < 0) return;
+		if (this.multipleAllowed && !this.optionsSelected[0] && (this.explicitSelection || !this.selectMultipleWithCtrl || (event && (event.ctrlKey || event.metaKey)))) {
 			// Select the option with the specified value
 			this.optionsSelected[optionIndex] = true;
 		} else {
@@ -176,6 +180,7 @@ class Dropdown {
 			}
 			this.optionsSelected[optionIndex] = true;
 		}
+		this.lastSelected = optionIndex;
 		// A change has occurred, re-render the dropdown options
 		const menuScroll = this.menuElem.scrollTop;
 		this.render();
@@ -312,7 +317,7 @@ class Dropdown {
 		if (this.doubleClickTimeout !== null) this.clearDoubleClickTimeout();
 		if (doubleClick) {
 			// Double click
-			if (this.multipleAllowed && option === 0) {
+			if (!this.explicitSelection && this.multipleAllowed && option === 0) {
 				for (let i = 1; i < this.optionsSelected.length; i++) {
 					this.optionsSelected[i] = !this.optionsSelected[i];
 				}

@@ -204,6 +204,9 @@ interface PullRequestConfigCustom extends PullRequestConfigBase {
 export type PullRequestConfig = PullRequestConfigBuiltIn | PullRequestConfigCustom;
 
 export interface GitRepoState {
+	branchFilterMode: 'include' | 'exclude';
+	/** Full ref names distinguish local and remote branches with the same display name. */
+	excludedBranchRefs: string[];
 	cdvDivider: number;
 	cdvHeight: number;
 	columnWidths: ColumnWidth[] | null;
@@ -950,7 +953,10 @@ export interface ResponseFetchIntoLocalBranch extends ResponseWithErrorInfo {
 export interface RequestLoadCommits extends RepoRequest {
 	readonly command: 'loadCommits';
 	readonly refreshId: number;
-	readonly branches: ReadonlyArray<string> | null; // null => Show All
+	readonly branches: ReadonlyArray<string> | null; // null => no inclusion filter
+	readonly excludedBranchRefs?: ReadonlyArray<string>;
+	/** Only set when this request immediately follows a repository information response. */
+	readonly repoInfoRefreshId?: number;
 	readonly authors: ReadonlyArray<string> | null; // null => Show All
 	readonly maxCommits: number;
 	readonly showTags: boolean;
@@ -985,7 +991,14 @@ export interface ResponseLoadConfig extends ResponseWithErrorInfo {
 	readonly config: GitRepoConfig | null;
 }
 
+export interface BranchRef {
+	readonly ref: string;
+	/** A temporarily hidden remote must not be mistaken for a deleted branch. */
+	readonly visible: boolean;
+}
+
 export interface RequestLoadRepoInfo extends RepoRequest {
+	readonly excludeMode?: boolean;
 	readonly command: 'loadRepoInfo';
 	readonly refreshId: number;
 	readonly showRemoteBranches: boolean;
@@ -994,6 +1007,7 @@ export interface RequestLoadRepoInfo extends RepoRequest {
 	readonly hideRemotes: ReadonlyArray<string>;
 }
 export interface ResponseLoadRepoInfo extends ResponseWithErrorInfo {
+	readonly branchRefs?: ReadonlyArray<BranchRef>;
 	readonly command: 'loadRepoInfo';
 	readonly refreshId: number;
 	readonly branches: ReadonlyArray<string>;

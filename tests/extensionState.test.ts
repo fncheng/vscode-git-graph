@@ -4,7 +4,7 @@ jest.mock('vscode', () => vscode, { virtual: true });
 jest.mock('fs');
 
 import * as fs from 'fs';
-import { ExtensionState } from '../src/extensionState';
+import { DEFAULT_REPO_STATE, ExtensionState } from '../src/extensionState';
 import { BooleanOverride, FileViewType, GitGraphViewGlobalState, GitGraphViewWorkspaceState, GitRepoState, RepoCommitOrdering } from '../src/types';
 import { GitExecutable } from '../src/utils';
 import { EventEmitter } from '../src/utils/event';
@@ -57,6 +57,7 @@ describe('ExtensionState', () => {
 		it('Should return the stored repositories', () => {
 			// Setup
 			const repoState: GitRepoState = {
+				...DEFAULT_REPO_STATE,
 				cdvDivider: 0.5,
 				cdvHeight: 250,
 				columnWidths: null,
@@ -105,6 +106,7 @@ describe('ExtensionState', () => {
 			// Assert
 			expect(result).toStrictEqual({
 				'/path/to/repo': {
+					...DEFAULT_REPO_STATE,
 					cdvDivider: 0.5,
 					cdvHeight: 250,
 					columnWidths: null,
@@ -143,6 +145,7 @@ describe('ExtensionState', () => {
 			// Assert
 			expect(result).toStrictEqual({
 				'/path/to/repo': {
+					...DEFAULT_REPO_STATE,
 					cdvDivider: 0.5,
 					cdvHeight: 250,
 					columnWidths: null,
@@ -181,6 +184,7 @@ describe('ExtensionState', () => {
 			// Assert
 			expect(result).toStrictEqual({
 				'/path/to/repo': {
+					...DEFAULT_REPO_STATE,
 					cdvDivider: 0.5,
 					cdvHeight: 250,
 					columnWidths: null,
@@ -219,6 +223,7 @@ describe('ExtensionState', () => {
 			// Assert
 			expect(result).toStrictEqual({
 				'/path/to/repo': {
+					...DEFAULT_REPO_STATE,
 					cdvDivider: 0.5,
 					cdvHeight: 250,
 					columnWidths: null,
@@ -257,6 +262,7 @@ describe('ExtensionState', () => {
 			// Assert
 			expect(result).toStrictEqual({
 				'/path/to/repo': {
+					...DEFAULT_REPO_STATE,
 					cdvDivider: 0.5,
 					cdvHeight: 250,
 					columnWidths: null,
@@ -298,6 +304,7 @@ describe('ExtensionState', () => {
 			// Assert
 			expect(result).toStrictEqual({
 				'/path/to/repo-1': {
+					...DEFAULT_REPO_STATE,
 					cdvDivider: 0.5,
 					cdvHeight: 250,
 					columnWidths: null,
@@ -319,6 +326,7 @@ describe('ExtensionState', () => {
 					workspaceFolderIndex: null
 				},
 				'/path/to/repo-2': {
+					...DEFAULT_REPO_STATE,
 					cdvDivider: 0.5,
 					cdvHeight: 250,
 					columnWidths: null,

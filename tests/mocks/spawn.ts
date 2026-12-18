@@ -7,6 +7,7 @@ export function mockSpyOnSpawn(spyOnSpawn: jest.SpyInstance, callback: (onCallba
 			callback(onCallbacks, stderrOnCallbacks, stdoutOnCallbacks);
 		}, 1);
 		return {
+			stdin: { on: jest.fn(), end: jest.fn() },
 			on: (event: string, callback: (...args: any[]) => void) => onCallbacks[event] = callback,
 			stderr: {
 				on: (event: string, callback: (...args: any[]) => void) => stderrOnCallbacks[event] = callback

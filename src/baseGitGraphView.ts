@@ -2,7 +2,7 @@ import * as path from 'path';
 import * as vscode from 'vscode';
 import { AvatarManager } from './avatarManager';
 import { getConfig } from './config';
-import { DataSource, GitConfigKey } from './dataSource';
+import { BranchReference, DataSource, GitConfigKey } from './dataSource';
 import { ExtensionState } from './extensionState';
 import { Logger } from './logger';
 import { RepoFileWatcher } from './repoFileWatcher';
@@ -29,6 +29,8 @@ export abstract class BaseGitGraphView extends Disposable {
 
 	private loadRepoInfoRefreshId: number = 0;
 	private loadCommitsRefreshId: number = 0;
+	// Share reference hashes with the matching log request only, never across refreshes or views.
+	private pendingRefs?: { repo: string, refreshId: number, refs: ReadonlyArray<BranchReference> };
 
 	/**
 	 * Get the webview instance.
@@ -404,11 +406,14 @@ export abstract class BaseGitGraphView extends Disposable {
 				break;
 			case 'loadCommits':
 				this.loadCommitsRefreshId = msg.refreshId;
+				const snapshot = this.pendingRefs;
+				const refs = snapshot && snapshot.repo === msg.repo && snapshot.refreshId === msg.repoInfoRefreshId ? snapshot.refs : undefined;
+				this.pendingRefs = undefined;
 				this.sendMessage({
 					command: 'loadCommits',
 					refreshId: msg.refreshId,
 					onlyFollowFirstParent: msg.onlyFollowFirstParent,
-					...await this.dataSource.getCommits(msg.repo, msg.branches, msg.authors, msg.maxCommits, msg.showTags, msg.showRemoteBranches, msg.includeCommitsMentionedByReflogs, msg.onlyFollowFirstParent, msg.commitOrdering, msg.remotes, msg.hideRemotes, msg.stashes, msg.simplifyByDecoration, msg.pathFilter)
+					...await this.dataSource.getCommits(msg.repo, msg.branches, msg.authors, msg.maxCommits, msg.showTags, msg.showRemoteBranches, msg.includeCommitsMentionedByReflogs, msg.onlyFollowFirstParent, msg.commitOrdering, msg.remotes, msg.hideRemotes, msg.stashes, msg.simplifyByDecoration, msg.pathFilter, msg.excludedBranchRefs, refs)
 				});
 				break;
 			case 'loadConfig':
@@ -420,7 +425,11 @@ export abstract class BaseGitGraphView extends Disposable {
 				break;
 			case 'loadRepoInfo':
 				this.loadRepoInfoRefreshId = msg.refreshId;
-				let repoInfo = await this.dataSource.getRepoInfo(msg.repo, msg.showRemoteBranches, msg.showStashes, msg.hideRemotes), isRepo = true;
+				this.pendingRefs = undefined;
+				const { refSnapshot, ...repoInfo } = await this.dataSource.getRepoInfo(msg.repo, msg.showRemoteBranches, msg.showStashes, msg.hideRemotes, msg.excludeMode);
+				if (this.loadRepoInfoRefreshId !== msg.refreshId) break;
+				if (refSnapshot) this.pendingRefs = { repo: msg.repo, refreshId: msg.refreshId, refs: refSnapshot };
+				let isRepo = true;
 				if (repoInfo.error) {
 					// If an error occurred, check to make sure the repo still exists
 					isRepo = (await this.dataSource.repoRoot(msg.repo)) !== null;
@@ -761,7 +770,7 @@ export abstract class BaseGitGraphView extends Disposable {
 				<div id="controls"${stickyClassAttr}>
 					<div id="filterControls" style="display: flex; flex-wrap: wrap; justify-content: center">
 						<span id="repoControl" style="flex: 1; "><span class="unselectable">Repo: </span><div id="repoDropdown" class="dropdown"></div></span>
-						<span id="branchControl" style="flex: 2; max-width: ${50 - 6 * optElements}vw;"><span class="unselectable">Branches: </span><div id="branchDropdown" class="dropdown"></div></span>
+						<span id="branchControl" style="flex: 2; max-width: ${50 - 6 * optElements}vw;"><span id="branchFilterLabel" class="unselectable">Branches: </span><div id="branchDropdown" class="dropdown"></div></span>
 						<span id="pathFilterControl" ${pathFilterStyle} title="Select path by context menu in file explorer"><span class="unselectable">Paths: </span><div id="pathFilterDropdown" class="dropdown"></div></span>
 						<span id="authorControl" style="flex: 1; max-width: ${30 - 3 * optElements}vw;"><span class="unselectable">Authors: </span><div id="authorDropdown" class="dropdown"></div></span>
 						<label id="showRemoteBranchesControl" ${hideRemotes} title="Show Remote Branches"><input type="checkbox" id="showRemoteBranchesCheckbox" tabindex="-1"><span class="customCheckbox"></span>Remotes</label>

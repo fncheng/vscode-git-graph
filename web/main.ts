@@ -11,7 +11,10 @@ class GitGraphView {
 	private commitLookup: { [hash: string]: number } = {};
 	private onlyFollowFirstParent: boolean = false;
 	private avatars: AvatarImageCollection = {};
+	// Keep the include selection independent of the repository's saved exclusions.
 	private currentBranches: string[] | null = null;
+	private branchRefs: ReadonlyArray<GG.BranchRef> = [];
+	private visibleBranchRefs = new Set<string>();
 	private currentAuthors: string[] | null = null;
 
 	private currentRepo!: string;
@@ -97,11 +100,14 @@ class GitGraphView {
 		});
 
 		this.branchDropdown = new Dropdown('branchDropdown', false, true, 'Branches', (values) => {
-			this.currentBranches = values;
-			this.maxCommits = this.config.initialLoadCommits;
-			this.saveState();
-			this.clearCommits();
-			this.requestLoadRepoInfoAndCommits(true, true);
+			if (this.excludingBranches) {
+				// Preserve exclusions belonging to remotes that are temporarily hidden.
+				const hidden = this.gitRepos[this.currentRepo].excludedBranchRefs.filter(ref => !this.visibleBranchRefs.has(ref));
+				this.saveRepoStateValue(this.currentRepo, 'excludedBranchRefs', hidden.concat(values.filter(ref => ref !== SHOW_ALL_BRANCHES)));
+			} else {
+				this.currentBranches = values;
+			}
+			this.reloadBranchSelection();
 		}, this.config.singleBranchSelect);
 		this.authorDropdown = new Dropdown('authorDropdown', false, true, 'Authors', (values) => {
 			this.currentAuthors = values;
@@ -161,8 +167,18 @@ class GitGraphView {
 			this.avatars = prevState.avatars;
 			this.gitConfig = prevState.gitConfig;
 			this.selectedCommits = new Set(prevState.selectedCommits || []);
-			this.loadRepoInfo(prevState.gitBranches, prevState.gitBranchHead, prevState.gitRemotes, prevState.gitStashes, true);
-			this.loadCommits(prevState.commits, prevState.commitHead, prevState.gitTags, prevState.moreCommitsAvailable, prevState.onlyFollowFirstParent);
+			const previous = prevState.gitRepos[this.currentRepo];
+			const repo = this.gitRepos[this.currentRepo];
+			// Never paint a cached graph from another filter while the fresh request is pending.
+			if (previous && previous.branchFilterMode === repo.branchFilterMode && (!this.excludingBranches ||
+				(prevState.branchRefs && arraysStrictlyEqual(previous.excludedBranchRefs, repo.excludedBranchRefs)))) {
+				this.loadRepoInfo(prevState.gitBranches, prevState.gitBranchHead, prevState.gitRemotes, prevState.gitStashes, true, prevState.branchRefs);
+				this.loadCommits(prevState.commits, prevState.commitHead, prevState.gitTags, prevState.moreCommitsAvailable, prevState.onlyFollowFirstParent);
+			} else {
+				this.maxCommits = this.config.initialLoadCommits;
+				this.expandedCommit = null;
+				this.selectedCommits.clear();
+			}
 			this.findWidget.restoreState(prevState.findWidget);
 			this.settingsWidget.restoreState(prevState.settingsWidget);
 			this.showRemoteBranchesElem.checked = getShowRemoteBranches(this.gitRepos[prevState.currentRepo].showRemoteBranchesV2);
@@ -274,6 +290,10 @@ class GitGraphView {
 		this.gitStashes = [];
 		this.gitTags = [];
 		this.currentBranches = null;
+		this.branchRefs = [];
+		this.visibleBranchRefs.clear();
+		this.branchDropdown.close();
+		this.branchDropdown.setOptions([{ name: 'Loading ...', value: SHOW_ALL_BRANCHES }], null);
 		this.currentAuthors = [];
 		this.renderFetchButton();
 		this.closeCommitDetails(false);
@@ -356,11 +376,12 @@ class GitGraphView {
 		return paths.length > 0 ? paths.join(', ') : null;
 	}
 
-	private loadRepoInfo(branchOptions: ReadonlyArray<string>, branchHead: string | null, remotes: ReadonlyArray<string>, stashes: ReadonlyArray<GG.GitStash>, isRepo: boolean) {
+	private loadRepoInfo(branchOptions: ReadonlyArray<string>, branchHead: string | null, remotes: ReadonlyArray<string>, stashes: ReadonlyArray<GG.GitStash>, isRepo: boolean, branchRefs: ReadonlyArray<GG.BranchRef> = []) {
 		// Changes to this.gitStashes are reflected as changes to the commits when loadCommits is run
 		this.gitStashes = stashes;
 
-		if (!isRepo || (!this.currentRepoRefreshState.hard && arraysStrictlyEqual(this.gitBranches, branchOptions) && this.gitBranchHead === branchHead && arraysStrictlyEqual(this.gitRemotes, remotes))) {
+		if (!isRepo || (!this.currentRepoRefreshState.hard && arraysStrictlyEqual(this.gitBranches, branchOptions) && this.gitBranchHead === branchHead && arraysStrictlyEqual(this.gitRemotes, remotes)
+			&& arraysEqual(this.branchRefs, branchRefs, (a, b) => a.ref === b.ref && a.visible === b.visible))) {
 			this.saveState();
 			this.finaliseLoadRepoInfo(false, isRepo);
 			return;
@@ -373,6 +394,66 @@ class GitGraphView {
 
 		// Update the state of the fetch button
 		this.renderFetchButton();
+
+		this.branchRefs = branchRefs;
+		this.renderBranchDropdown();
+		this.saveState();
+
+		this.authorDropdown.setOptions(this.getAuthorOptions(), this.currentAuthors);
+
+		// Remove hidden remotes that no longer exist
+		let hiddenRemotes = this.gitRepos[this.currentRepo].hideRemotes;
+		let hideRemotes = hiddenRemotes.filter((hiddenRemote) => remotes.includes(hiddenRemote));
+		if (hiddenRemotes.length !== hideRemotes.length) {
+			this.saveRepoStateValue(this.currentRepo, 'hideRemotes', hideRemotes);
+		}
+
+		this.finaliseLoadRepoInfo(true, isRepo);
+	}
+
+	private get excludingBranches() {
+		return this.gitRepos[this.currentRepo].branchFilterMode === 'exclude';
+	}
+
+	/** Reload real refs on mode changes, keeping the include selection for the return trip. */
+	public setBranchFilterMode(mode: GG.GitRepoState['branchFilterMode']) {
+		this.saveRepoStateValue(this.currentRepo, 'branchFilterMode', mode);
+		this.branchDropdown.close();
+		this.branchDropdown.setOptions([{ name: 'Loading ...', value: SHOW_ALL_BRANCHES }], null);
+		this.maxCommits = this.config.initialLoadCommits;
+		this.clearCommitSelection();
+		this.refresh(true);
+	}
+
+	private reloadBranchSelection() {
+		this.maxCommits = this.config.initialLoadCommits;
+		this.clearCommitSelection();
+		this.clearCommits();
+		this.requestLoadRepoInfoAndCommits(true, true);
+	}
+
+	/** Only real branch refs are eligible for exclusion. HEAD and globs stay include-only. */
+	private renderBranchDropdown() {
+		document.getElementById('branchControl')!.classList.toggle('excludingBranches', this.excludingBranches);
+		document.getElementById('branchFilterLabel')!.textContent = this.excludingBranches ? 'Exclude Branches: ' : 'Branches: ';
+		this.visibleBranchRefs.clear();
+		if (this.excludingBranches) {
+			const existing = new Set(this.branchRefs.map(branch => branch.ref));
+			const saved = this.gitRepos[this.currentRepo].excludedBranchRefs;
+			const exclusions = saved.filter(ref => existing.has(ref));
+			if (this.currentRepoRefreshState.requestingRepoInfo && saved.length !== exclusions.length) {
+				this.saveRepoStateValue(this.currentRepo, 'excludedBranchRefs', exclusions);
+			}
+			const options: DropdownOption[] = [{ name: 'Show All', value: SHOW_ALL_BRANCHES }];
+			for (const branch of this.branchRefs) {
+				if (!branch.visible) continue;
+				this.visibleBranchRefs.add(branch.ref);
+				const remote = branch.ref.startsWith('refs/remotes/');
+				options.push({ name: branch.ref.substring(remote ? 13 : 11), value: branch.ref, hint: remote ? 'Remote' : 'Local' });
+			}
+			this.branchDropdown.setOptions(options, exclusions, true);
+			return;
+		}
 
 		const filterCurrentBranches = () => {
 			// Configure current branches
@@ -408,20 +489,7 @@ class GitGraphView {
 		}
 		filterCurrentBranches();
 
-		this.saveState();
-
-		// Set up branch dropdown options
 		this.branchDropdown.setOptions(this.getBranchOptions(true), this.currentBranches);
-		this.authorDropdown.setOptions(this.getAuthorOptions(), this.currentAuthors);
-
-		// Remove hidden remotes that no longer exist
-		let hiddenRemotes = this.gitRepos[this.currentRepo].hideRemotes;
-		let hideRemotes = hiddenRemotes.filter((hiddenRemote) => remotes.includes(hiddenRemote));
-		if (hiddenRemotes.length !== hideRemotes.length) {
-			this.saveRepoStateValue(this.currentRepo, 'hideRemotes', hideRemotes);
-		}
-
-		this.finaliseLoadRepoInfo(true, isRepo);
 	}
 
 	private finaliseLoadRepoInfo(repoInfoChanges: boolean, isRepo: boolean) {
@@ -430,7 +498,7 @@ class GitGraphView {
 			if (isRepo) {
 				refreshState.repoInfoChanges = refreshState.repoInfoChanges || repoInfoChanges;
 				refreshState.requestingRepoInfo = false;
-				this.requestLoadCommits();
+				this.requestLoadCommits(refreshState.loadRepoInfoRefreshId);
 			} else {
 				dialog.closeActionRunning();
 				refreshState.inProgress = false;
@@ -602,22 +670,20 @@ class GitGraphView {
 	}
 
 	public processLoadRepoInfoResponse(msg: GG.ResponseLoadRepoInfo) {
+		const refreshState = this.currentRepoRefreshState;
+		if (!refreshState.inProgress || refreshState.loadRepoInfoRefreshId !== msg.refreshId) return;
 		if (msg.error === null) {
-			const refreshState = this.currentRepoRefreshState;
-			if (refreshState.inProgress && refreshState.loadRepoInfoRefreshId === msg.refreshId) {
-				this.loadRepoInfo(msg.branches, msg.head, msg.remotes, msg.stashes, msg.isRepo);
-			}
+			this.loadRepoInfo(msg.branches, msg.head, msg.remotes, msg.stashes, msg.isRepo, msg.branchRefs);
 		} else {
 			this.displayLoadDataError('Unable to load Repository Info', msg.error);
 		}
 	}
 
 	public processLoadCommitsResponse(msg: GG.ResponseLoadCommits) {
+		const refreshState = this.currentRepoRefreshState;
+		if (!refreshState.inProgress || refreshState.loadCommitsRefreshId !== msg.refreshId) return;
 		if (msg.error === null) {
-			const refreshState = this.currentRepoRefreshState;
-			if (refreshState.inProgress && refreshState.loadCommitsRefreshId === msg.refreshId) {
-				this.loadCommits(msg.commits, msg.head, msg.tags, msg.moreCommitsAvailable, msg.onlyFollowFirstParent, msg.pathFilterActive);
-			}
+			this.loadCommits(msg.commits, msg.head, msg.tags, msg.moreCommitsAvailable, msg.onlyFollowFirstParent, msg.pathFilterActive);
 		} else {
 			const error = this.gitBranches.length === 0 && msg.error.indexOf('bad revision \'HEAD\'') > -1
 				? 'There are no commits in this repository.'
@@ -761,6 +827,7 @@ class GitGraphView {
 		const repoState = this.gitRepos[this.currentRepo];
 		sendMessage({
 			command: 'loadRepoInfo',
+			excludeMode: this.excludingBranches,
 			repo: this.currentRepo,
 			refreshId: ++this.currentRepoRefreshState.loadRepoInfoRefreshId,
 			showRemoteBranches: getShowRemoteBranches(repoState.showRemoteBranchesV2),
@@ -770,13 +837,15 @@ class GitGraphView {
 		});
 	}
 
-	private requestLoadCommits() {
+	private requestLoadCommits(repoInfoRefreshId?: number) {
 		const repoState = this.gitRepos[this.currentRepo];
 		sendMessage({
 			command: 'loadCommits',
+			repoInfoRefreshId,
 			repo: this.currentRepo,
 			refreshId: ++this.currentRepoRefreshState.loadCommitsRefreshId,
-			branches: this.currentBranches === null || (this.currentBranches.length === 1 && this.currentBranches[0] === SHOW_ALL_BRANCHES) ? null : this.currentBranches,
+			excludedBranchRefs: this.excludingBranches ? repoState.excludedBranchRefs.filter(ref => this.visibleBranchRefs.has(ref)) : undefined,
+			branches: this.excludingBranches || this.currentBranches === null || (this.currentBranches.length === 1 && this.currentBranches[0] === SHOW_ALL_BRANCHES) ? null : this.currentBranches,
 			authors: this.currentAuthors === null || (this.currentAuthors.length === 1 && this.currentAuthors[0] === SHOW_ALL_BRANCHES) ? null : this.currentAuthors,
 			maxCommits: this.maxCommits,
 			showTags: getShowTags(repoState.showTags),
@@ -886,6 +955,7 @@ class GitGraphView {
 			currentRepoLoading: this.currentRepoLoading,
 			gitRepos: this.gitRepos,
 			gitBranches: this.gitBranches,
+			branchRefs: this.currentRepoRefreshState.requestingRepoInfo ? undefined : this.branchRefs,
 			gitBranchHead: this.gitBranchHead,
 			gitConfig: this.gitConfig,
 			gitRemotes: this.gitRemotes,
@@ -1282,6 +1352,14 @@ class GitGraphView {
 		}
 		this.tableElem.innerHTML = '<table>' + html + '</table>';
 		this.footerElem.innerHTML = this.moreCommitsAvailable ? '<div id="loadMoreCommitsBtn" class="roundedBtn">Load More Commits</div>' : '';
+		if (this.commits.length === 0 && this.excludingBranches && this.gitRepos[this.currentRepo].excludedBranchRefs.some(ref => this.visibleBranchRefs.has(ref))) {
+			this.footerElem.innerHTML = '<span role="status">No commits match the current filters.</span> <button id="clearBranchExclusions" class="roundedBtn">Clear exclusions</button>';
+			document.getElementById('clearBranchExclusions')!.addEventListener('click', () => {
+				this.saveRepoStateValue(this.currentRepo, 'excludedBranchRefs', []);
+				this.renderBranchDropdown();
+				this.reloadBranchSelection();
+			});
+		}
 		this.makeTableResizable();
 		this.findWidget.refresh();
 		this.renderedGitBranchHead = this.gitBranchHead;
@@ -1396,7 +1474,8 @@ class GitGraphView {
 
 	private getBranchContextMenuActions(target: DialogTarget & RefTarget): ContextMenuActions {
 		const refName = target.ref, visibility = this.config.contextMenuActionsVisibility.branch;
-		const isSelectedInBranchesDropdown = this.branchDropdown.isSelected(refName);
+		const filterValue = this.excludingBranches ? 'refs/heads/' + refName : refName;
+		const isSelectedInBranchesDropdown = this.branchDropdown.isSelected(filterValue);
 
 		return [[
 			{
@@ -1528,13 +1607,15 @@ class GitGraphView {
 				}
 			},
 			{
-				title: 'Select in Branches Dropdown',
-				visible: visibility.selectInBranchesDropdown && (!isSelectedInBranchesDropdown || this.branchDropdown.isShowAllSelected()),
-				onClick: (e) => this.branchDropdown.selectOption(refName, e)
+				title: this.excludingBranches ? 'Exclude Branch' : 'Select in Branches Dropdown',
+				visible: visibility.selectInBranchesDropdown && (this.excludingBranches
+					? this.visibleBranchRefs.has(filterValue) && !isSelectedInBranchesDropdown
+					: !isSelectedInBranchesDropdown || this.branchDropdown.isShowAllSelected()),
+				onClick: (e) => this.branchDropdown.selectOption(filterValue, e)
 			},
 			{
 				title: 'Unselect in Branches Dropdown',
-				visible: visibility.unselectInBranchesDropdown && isSelectedInBranchesDropdown,
+				visible: !this.excludingBranches && visibility.unselectInBranchesDropdown && isSelectedInBranchesDropdown,
 				onClick: () => this.branchDropdown.unselectOption(refName)
 			}
 		], [
@@ -1731,7 +1812,8 @@ class GitGraphView {
 		const refName = target.ref, visibility = this.config.contextMenuActionsVisibility.remoteBranch;
 		const branchName = remote !== '' ? refName.substring(remote.length + 1) : '';
 		const prefixedRefName = 'remotes/' + refName;
-		const isSelectedInBranchesDropdown = this.branchDropdown.isSelected(prefixedRefName);
+		const filterValue = this.excludingBranches ? 'refs/remotes/' + refName : prefixedRefName;
+		const isSelectedInBranchesDropdown = this.branchDropdown.isSelected(filterValue);
 		return [[
 			{
 				title: 'Checkout Branch' + ELLIPSIS,
@@ -1810,13 +1892,15 @@ class GitGraphView {
 				}
 			},
 			{
-				title: 'Select in Branches Dropdown',
-				visible: visibility.selectInBranchesDropdown && (!isSelectedInBranchesDropdown || this.branchDropdown.isShowAllSelected()),
-				onClick: (e) => this.branchDropdown.selectOption(prefixedRefName, e)
+				title: this.excludingBranches ? 'Exclude Branch' : 'Select in Branches Dropdown',
+				visible: visibility.selectInBranchesDropdown && (this.excludingBranches
+					? this.visibleBranchRefs.has(filterValue) && !isSelectedInBranchesDropdown
+					: !isSelectedInBranchesDropdown || this.branchDropdown.isShowAllSelected()),
+				onClick: (e) => this.branchDropdown.selectOption(filterValue, e)
 			},
 			{
 				title: 'Unselect in Branches Dropdown',
-				visible: visibility.unselectInBranchesDropdown && isSelectedInBranchesDropdown,
+				visible: !this.excludingBranches && visibility.unselectInBranchesDropdown && isSelectedInBranchesDropdown,
 				onClick: () => this.branchDropdown.unselectOption(prefixedRefName)
 			}
 		], [

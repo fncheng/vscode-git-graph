@@ -878,6 +878,13 @@ body.tagLabelsRightAligned .gitRef.tag{
 #showRemoteBranchesControl > .customCheckbox, #simplifyByDecorationControl > .customCheckbox{
 	margin-right:6px;
 }
+/* Let the longer exclusion label wrap to its own toolbar row on narrow panels. */
+#branchControl.excludingBranches{
+	min-width:min(225px, 100vw - 152px);
+}
+#branchControl.excludingBranches #branchDropdown{
+	min-width:0;
+}
 #controls.singleRepo #repoControl{
 	display:none;
 }
@@ -987,6 +994,13 @@ body.tagLabelsRightAligned .gitRef.tag{
 
 /* Buttons */
 
+#clearBranchExclusions{
+	display:inline-block;
+	margin:8px;
+	padding:4px 10px;
+	color:inherit;
+	border-radius:14px;
+}
 #loadMoreCommitsBtn, #rescanForReposBtn{
 	height:28px;
 	margin:10px auto;

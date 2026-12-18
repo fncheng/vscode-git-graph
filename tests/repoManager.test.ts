@@ -1223,6 +1223,7 @@ describe('RepoManager', () => {
 			);
 
 			const newRepoState = {
+				...mockRepoState(),
 				cdvDivider: 0.75,
 				cdvHeight: 300,
 				columnWidths: null,
@@ -1892,6 +1893,7 @@ describe('RepoManager', () => {
 				// Assert
 				const expected: GitRepoSet = {
 					'/path/to/workspace-folder1/repo': {
+						...mockRepoState(),
 						cdvDivider: 0.5,
 						cdvHeight: 250,
 						columnWidths: null,
@@ -2245,6 +2247,7 @@ describe('RepoManager', () => {
 			expect(vscode.window.showInformationMessage).toHaveBeenCalledWith('Successfully exported the Git Graph Repository Configuration to "/path/to/workspace-folder1/repo1/.vscode/vscode-git-graph.json".');
 			expect(spyOnSaveRepos).toHaveBeenCalledWith({
 				'/path/to/workspace-folder1/repo1': {
+					...mockRepoState(),
 					cdvDivider: 0.5,
 					cdvHeight: 250,
 					columnWidths: null,
@@ -2323,6 +2326,7 @@ describe('RepoManager', () => {
 			expect(vscode.window.showInformationMessage).toHaveBeenCalledWith('Successfully exported the Git Graph Repository Configuration to "/path/to/workspace-folder1/repo1/.vscode/vscode-git-graph.json".');
 			expect(spyOnSaveRepos).toHaveBeenCalledWith({
 				'/path/to/workspace-folder1/repo1': {
+					...mockRepoState(),
 					cdvDivider: 0.5,
 					cdvHeight: 250,
 					columnWidths: null,

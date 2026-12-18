@@ -154,7 +154,9 @@ class SettingsWidget {
 			let html = '<div class="settingsSection general"><h3>General</h3>' +
 				'<table>' +
 				'<tr class="lineAbove"><td class="left">Name:</td><td class="leftWithEllipsis" title="' + escapedRepoName + (this.repo.name === null ? ' (Default Name from the File System)' : '') + '">' + escapedRepoName + '</td><td class="btns right"><div id="editRepoName" title="Edit Name' + ELLIPSIS + '">' + SVG_ICONS.pencil + '</div>' + (this.repo.name !== null ? ' <div id="deleteRepoName" title="Delete Name' + ELLIPSIS + '">' + SVG_ICONS.close + '</div>' : '') + '</td></tr>' +
-				'<tr class="lineAbove lineBelow"><td class="left">Initial Branches:</td><td class="leftWithEllipsis" title="' + initialBranchesStr + ' (' + (initialBranchesLocallyConfigured ? 'Local' : 'Global') + ')">' + initialBranchesStr + '</td><td class="btns right"><div id="editInitialBranches" title="Edit Initial Branches' + ELLIPSIS + '">' + SVG_ICONS.pencil + '</div>' + (initialBranchesLocallyConfigured ? ' <div id="clearInitialBranches" title="Clear Initial Branches' + ELLIPSIS + '">' + SVG_ICONS.close + '</div>' : '') + '</td></tr>' +
+				'<tr class="lineAbove"><td class="left"><label for="branchFilterMode">Branch Filter Mode:</label></td>' +
+					'<td class="left" colspan="2"><select id="branchFilterMode"><option value="include">Include selected</option><option value="exclude">Exclude selected</option></select></td></tr>' +
+					'<tr id="initialBranchesRow" class="lineAbove lineBelow"><td class="left">Initial Branches:</td><td class="leftWithEllipsis" title="' + initialBranchesStr + ' (' + (initialBranchesLocallyConfigured ? 'Local' : 'Global') + ')">' + initialBranchesStr + '</td><td class="btns right"><div id="editInitialBranches" title="Edit Initial Branches' + ELLIPSIS + '">' + SVG_ICONS.pencil + '</div>' + (initialBranchesLocallyConfigured ? ' <div id="clearInitialBranches" title="Clear Initial Branches' + ELLIPSIS + '">' + SVG_ICONS.close + '</div>' : '') + '</td></tr>' +
 				'</table>' +
 				'<label id="settingsShowStashes"><input type="checkbox" id="settingsShowStashesCheckbox" tabindex="-1"><span class="customCheckbox"></span>Show Stashes</label><br/>' +
 				'<label id="settingsShowTags"><input type="checkbox" id="settingsShowTagsCheckbox" tabindex="-1"><span class="customCheckbox"></span>Show Tags</label><br/>' +
@@ -269,6 +271,17 @@ class SettingsWidget {
 					}, null);
 				});
 			}
+
+			const mode = <HTMLSelectElement>document.getElementById('branchFilterMode')!;
+			const initialBranchesRow = document.getElementById('initialBranchesRow')!;
+			mode.value = this.repo.branchFilterMode;
+			initialBranchesRow.hidden = mode.value === 'exclude';
+			mode.addEventListener('keydown', event => event.stopPropagation());
+			mode.addEventListener('change', () => {
+				if (this.currentRepo === null) return;
+				initialBranchesRow.hidden = mode.value === 'exclude';
+				this.view.setBranchFilterMode(mode.value === 'exclude' ? 'exclude' : 'include');
+			});
 
 			document.getElementById('editInitialBranches')!.addEventListener('click', () => {
 				if (this.repo === null) return;
